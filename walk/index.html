@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipit walk simulation</title>
+<meta name="claude:search" content="An interactive 3D walking simulation in a street. A blind pedestrian with a white cane wears camera glasses (a sculpted, grey, clothed figure) and walks past obstacles while spoken alerts play. Viewers start the walk, steer, add people, dogs, benches or pits, switch alerts off to compare, and see the view from the glasses with detection boxes.">
+<style>
+:root{color-scheme:light;--ink:#14222b;--paper:#fffdf6;--yel:#ffcf24;--red:#d63a2b}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:#cfe2ec;color:var(--ink);font:16px/1.45 "Atkinson Hyperlegible",Verdana,sans-serif;overflow:hidden;display:flex;flex-direction:column}
+#stage{position:relative;flex:1}
+#world{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+#top{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);width:max-content;max-width:calc(100% - 24px);text-align:center;pointer-events:none;background:rgba(16,24,29,.82);color:#fff;border-radius:14px;padding:9px 20px 10px;transition:opacity .5s}
+#top.off{opacity:0}
+h1,.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#say{font-size:24px;font-weight:700;line-height:1.25}
+#say.urgent{color:var(--yel)}
+#note{font-size:15px;color:#d5dee3}
+#note:empty{display:none}
+#eye{position:fixed;right:16px;top:14px;border:4px solid var(--paper);border-radius:12px;pointer-events:none}
+#eyeLabel{position:fixed;right:20px;font-size:13px;background:rgba(16,24,29,.75);color:#fff;padding:2px 8px;border-radius:6px 0 0 0;pointer-events:none}
+#tag{margin-left:auto;font-size:14px}#tag+#menu{margin-left:6px}
+#bar{position:relative;background:var(--paper);padding:5px 10px;display:flex;gap:6px;align-items:center}
+#more{position:absolute;right:10px;bottom:calc(100% + 8px);width:min(400px,calc(100% - 20px));background:var(--paper);border-radius:12px;padding:12px;display:flex;flex-wrap:wrap;gap:8px}
+#more[hidden]{display:none}
+#menu{margin-left:auto}
+button{min-height:44px;padding:0 14px;border:2px solid var(--ink);border-radius:10px;background:transparent;color:var(--ink);font:700 16px "Atkinson Hyperlegible",Verdana,sans-serif;cursor:pointer}
+button:hover{background:#efe9d4}
+button:focus-visible{outline:4px solid #1673c9;outline-offset:2px}
+button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+#go{background:var(--yel)}
+#more p{flex-basis:100%;margin:0;font-size:14px}
+@media(max-width:700px){#say{font-size:19px}#note{font-size:14px}button{padding:0 10px;font-size:14px}#tag{display:none}#tag+#menu{margin-left:auto}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="world" aria-label="3D street with a person wearing camera glasses"></canvas>
+<div id="top">
+  <h1>Pipit walk simulation</h1>
+  <div id="say" role="status">Loading the street…</div>
+  <div id="note"></div>
+</div></div>
+<canvas id="eye" aria-hidden="true"></canvas><div id="eyeLabel">Glasses view, simulated</div>
+<div id="bar">
+  <button id="go" disabled>Start walk</button>
+  <button id="again">Restart</button>
+  <button id="view">View: behind</button>
+  <span id="tag">Simulation, not live AI</span>
+  <button id="menu" aria-expanded="false" aria-controls="more">More</button>
+  <div id="more" hidden>
+  <button id="alerts" aria-pressed="true">Alerts</button>
+  <button id="voice" aria-pressed="true">Voice</button>
+  <button id="self" aria-pressed="false">Steer myself</button>
+  <button data-add="person">Add person</button>
+  <button data-add="dog">Add dog</button>
+  <button data-add="bench">Add bench</button>
+  <button data-add="pit">Add pit</button>
+  <p>Drag to look around, scroll to zoom. Steering uses the left and right arrow keys, or hold either half of the street. This is a simulation: it runs an early version of the app's alert rules, but object positions come from the 3D world, not from a real camera or AI. Pit alerts are planned, not built yet. Body shapes: MakeHuman (CC0).</p>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js';
+const $ = id => document.getElementById(id);
+
+/* ---------- Alert rules: an earlier version of the Pipit app rules ---------- */
+const CFG = { confirmHits: 3, approachGrowth: 1.15, closeHeight: 0.65, repeatMs: 6000, repeatStillMs: 15000, gapMs: 1500 };
+const VEHICLES = ['car', 'bus', 'truck', 'motorcycle', 'bicycle', 'train'];
+const MOVERS = ['person', 'dog', ...VEHICLES];
+const PLURAL = { person: 'people', bench: 'benches' };
+let tracks = [], spoken = new Map(), lastSpokeAt = -1e9;
+function updateTracks(dets, w, h, now) {
+  const free = new Set(tracks);
+  for (const d of dets) {
+    const [x, y, bw, bh] = d.bbox;
+    const o = { cx: (x + bw / 2) / w, cy: (y + bh / 2) / h, bw: bw / w, bh: bh / h };
+    let best = null, bestDist = 0.2;
+    for (const t of free) {
+      if (t.cls !== d.class) continue;
+      const dist = Math.hypot(t.cx - o.cx, t.cy - o.cy);
+      if (dist < bestDist) { best = t; bestDist = dist; }
+    }
+    if (best) free.delete(best);
+    else { best = { cls: d.class, hits: 0, size: Math.sqrt(o.bw * o.bh), hist: [] }; tracks.push(best); }
+    Object.assign(best, o, { box: d.bbox, seen: now, obj: d.obj });
+    best.hits++;
+    best.size = best.size * 0.6 + Math.sqrt(o.bw * o.bh) * 0.4;
+    best.hist.push({ t: now, s: best.size });
+    best.hist = best.hist.filter(p => now - p.t <= 1200);
+    const old = best.hist[0];
+    if (now - old.t >= 700 && best.size / old.s > CFG.approachGrowth) best.approachUntil = now + 1000;
+  }
+  tracks = tracks.filter(t => now - t.seen < 800);
+}
+const side = t => t.cx < 0.36 ? 'on your left' : t.cx > 0.64 ? 'on your right' : 'ahead';
+function groups(now) {
+  const map = new Map();
+  for (const t of tracks) {
+    if (t.hits < CFG.confirmHits) continue;
+    const state = now < (t.approachUntil || 0) ? 'approaching' : t.bh > CFG.closeHeight ? 'close' : 'seen';
+    const where = side(t), key = [t.cls, state, where].join('|');
+    if (!map.has(key)) map.set(key, { key, cls: t.cls, state, where, n: 0, objs: [] });
+    map.get(key).n++; map.get(key).objs.push(t.obj);
+  }
+  const rank = g => (g.state === 'approaching' ? 40 : g.state === 'close' ? 30 : 0)
+    + (VEHICLES.includes(g.cls) ? 15 : g.cls === 'person' ? 5 : 3) + (g.where === 'ahead' ? 4 : 0);
+  return [...map.values()].map(g => ({ ...g, rank: rank(g) })).sort((a, b) => b.rank - a.rank);
+}
+function phrase(g) {
+  const name = g.n === 1 ? g.cls : `${g.n} ${PLURAL[g.cls] || g.cls + 's'}`;
+  const how = g.state === 'approaching' && !MOVERS.includes(g.cls) ? 'getting closer' : g.state;
+  const text = `${name}${g.state === 'seen' ? '' : ' ' + how}, ${g.where}`;
+  return text[0].toUpperCase() + text.slice(1);
+}
+function nextAlert(now) {
+  for (const g of groups(now)) {
+    const urgent = g.rank >= 30, prev = spoken.get(g.key);
+    if (prev !== undefined && now - prev < (urgent ? CFG.repeatMs : CFG.repeatStillMs)) continue;
+    if (now - lastSpokeAt < (urgent ? 700 : CFG.gapMs)) return null;
+    spoken.set(g.key, now); lastSpokeAt = now;
+    return { text: phrase(g), urgent, objs: g.objs };
+  }
+  return null;
+}
+
+/* ---------- Street ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('world'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true; renderer.shadowMap.autoUpdate = false; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = .8;
+scene.fog = new THREE.Fog('#c9dbe4', 45, 150);
+scene.add(new THREE.HemisphereLight('#dcecfa', '#8d8a68', .9));
+const sun = new THREE.DirectionalLight('#ffedd0', 3.4);
+sun.castShadow = true; sun.shadow.bias = -.0004; sun.shadow.normalBias = .02; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, far: 50 });
+scene.add(sun, sun.target);
+const mats = {}, mat = c => mats[c] ||= new THREE.MeshStandardMaterial({ color: c, roughness: .85 });
+function add(parent, geo, color, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; parent.add(m); return m;
+}
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const cyl = (a, b, h, n = 20) => new THREE.CylinderGeometry(a, b, h, n);
+const cap = (r, l) => new THREE.CapsuleGeometry(r, l, 6, 14);
+const ball = (r) => new THREE.SphereGeometry(r, 20, 14);
+const LEN = 64;
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647, range = (a, b) => a + rnd() * (b - a);
+const aniso = renderer.capabilities.getMaxAnisotropy();
+// Every surface is painted here in code, so the page needs no picture files.
+function paint(size, draw, rx = 1, ry = 1, color = true) {
+  const c = document.createElement('canvas'); c.width = c.height = size; draw(c.getContext('2d'), size);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.anisotropy = aniso;
+  if (color) t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const speck = (g, n, w, a, tones) => { for (let i = 0; i < n; i++) { g.fillStyle = tones[i % tones.length]; g.globalAlpha = a * rnd(); const r = range(.5, 2.4); g.fillRect(rnd() * w, rnd() * w, r, r); } g.globalAlpha = 1; };
+const slabs = []; for (let y = 0; y < 12; y++) for (let x = 0; x < 6; x++) slabs.push([x + (y % 2) / 2 + range(-.03, .03), y, range(0, 1), range(-6, 6)]);
+const paving = (bump) => (g, n) => { // stone slabs in a running bond, 4 m to a tile
+  const w = n / 6, h = n / 12; g.fillStyle = bump ? '#222' : '#6f675b'; g.fillRect(0, 0, n, n);
+  for (const [x, y, v, k] of slabs) for (const o of [0, -6]) {
+    const L = 66 + v * 10; g.fillStyle = bump ? `hsl(0 0% ${70 + v * 18}%)` : `hsl(${34 + k} ${15 + v * 8}% ${L - 5}%)`;
+    g.beginPath(); g.roundRect((x + o) * w + 3, y * h + 3, w - 6, h - 6, 5); g.fill();
+    if (!bump) { g.globalAlpha = .16; g.fillStyle = v > .5 ? '#fff6e2' : '#5d5140'; for (let i = 0; i < 5; i++) { g.beginPath(); g.ellipse((x + o + range(.2, .8)) * w, (y + range(.25, .75)) * h, range(12, 60), range(6, 26), rnd() * 3, 0, 7); g.fill(); } g.globalAlpha = 1; }
+  }
+  speck(g, 60000, n, bump ? .35 : .3, ['#000', '#fff', '#4a4034', '#e9dfca']);
+};
+const flat = (w, d, x, y, z, o) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshStandardMaterial({ roughness: .95, ...o })); m.rotation.x = -Math.PI / 2; m.position.set(x, y, z); m.receiveShadow = true; scene.add(m); return m; };
+flat(5, 160, 0, 0, -45, { map: paint(2048, paving(false), 5 / 4, 40), bumpMap: paint(1024, paving(true), 5 / 4, 40, false), bumpScale: 2.2 });
+flat(7.8, 160, 6.4, -.1, -45, { map: paint(1024, (g, n) => { g.fillStyle = '#4a4c4f'; g.fillRect(0, 0, n, n); speck(g, 90000, n, .5, ['#1d1f21', '#85878a', '#303234', '#a3a29d']); }, 2, 44) });
+const lawn = paint(1024, (g, n) => {
+  g.fillStyle = '#56792f'; g.fillRect(0, 0, n, n);
+  for (let i = 0; i < 26000; i++) { const x = rnd() * n, y = rnd() * n; g.strokeStyle = `hsl(${range(76, 102)} ${range(34, 54)}% ${range(20, 46)}%)`; g.lineWidth = range(1, 2.4); g.beginPath(); g.moveTo(x, y); g.lineTo(x + range(-6, 6), y + range(-13, 13)); g.stroke(); }
+}, 22, 40);
+flat(90, 160, -47.6, -.02, -45, { map: lawn }); flat(90, 160, 55, -.05, -45, { map: lawn });
+add(scene, box(.18, .16, 160), '#b9b4a8', 2.6, -.075, -45); add(scene, box(.18, .16, 160), '#b9b4a8', 10.05, -.075, -45);
+for (const x of [3.05, 9.7]) flat(.12, 160, x, -.092, -45, { color: '#e9e8e2' });
+for (let z = 20; z > -120; z -= 6) flat(.13, 2.4, 6.4, -.092, z, { color: '#e9e8e2' });
+flat(5, .4, 0, .006, -LEN, { color: '#ffcf24' });
+
+const dummy = new THREE.Object3D();
+function many(geo, material, list, shadow = true) { // many copies in one draw
+  const m = new THREE.InstancedMesh(geo, material, list.length), c = new THREE.Color();
+  list.forEach((o, i) => { dummy.position.set(...o.p); dummy.rotation.set(...(o.r || [0, 0, 0])); dummy.scale.set(...(o.s || [1, 1, 1])); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix); if (o.c) m.setColorAt(i, c.set(o.c)); });
+  m.castShadow = shadow; m.receiveShadow = true; m.frustumCulled = false; scene.add(m); return m;
+}
+{ // grass blades along the paving
+  const blade = new THREE.BufferGeometry(); blade.setAttribute('position', new THREE.Float32BufferAttribute([-.007, 0, 0, .007, 0, 0, .012, .09, .02], 3)); blade.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
+  many(blade, new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 1 }), Array.from({ length: 16000 }, () => ({ p: [-2.5 - rnd() ** 2 * 1.9, -.01, range(8, -74)], r: [range(-.4, .4), rnd() * 6.3, range(-.4, .4)], s: [1, range(.5, 1.25), 1], c: `hsl(${Math.round(range(78, 100))}, 46%, ${Math.round(range(24, 42))}%)` })), false);
+}
+{ // white picket fence and flowers
+  const white = new THREE.MeshStandardMaterial({ color: '#f3f2ec', roughness: .7 }), shape = new THREE.Shape([[-.045, 0], [.045, 0], [.045, .86], [0, .95], [-.045, .86]].map(p => new THREE.Vector2(...p)));
+  const picket = new THREE.ExtrudeGeometry(shape, { depth: .02, bevelEnabled: false }); picket.rotateY(Math.PI / 2);
+  many(picket, white, Array.from({ length: 640 }, (_, i) => ({ p: [-4.6, .04, 10 - i * .15] })));
+  for (const y of [.3, .7]) { const m = new THREE.Mesh(box(.04, .08, 96), white); m.position.set(-4.64, y, -38); m.castShadow = true; scene.add(m); }
+  const stems = [], blooms = [];
+  for (let i = 0; i < 240; i++) { const x = range(-4.45, -4), z = range(4, -78), h = range(.2, .5); stems.push({ p: [x, h / 2, z], s: [range(1, 2), h, range(1, 2)], c: '#3f6b2c' }); blooms.push({ p: [x, h, z], s: [1, .75, 1], c: ['#c8202f', '#e9e4ea', '#d8465f', '#e8b532'][Math.floor(z / 9 + 90) % 4] }); }
+  many(new THREE.SphereGeometry(.07, 7, 5), new THREE.MeshStandardMaterial({ roughness: 1 }), stems); many(new THREE.IcosahedronGeometry(.055, 1), new THREE.MeshStandardMaterial({ roughness: .8 }), blooms);
+}
+{ // trees: birch and broadleaf, with clumps of leaves facing outward
+  const leafTex = paint(512, (g, n) => { g.clearRect(0, 0, n, n); for (let i = 0; i < 230; i++) { const a = rnd() * 6.3, q = Math.sqrt(rnd()) * n * .4; g.save(); g.translate(n / 2 + Math.cos(a) * q, n / 2 + Math.sin(a) * q); g.rotate(rnd() * 6.3); g.fillStyle = `hsl(${range(78, 104)} ${range(36, 56)}% ${range(26, 52)}%)`; g.beginPath(); g.ellipse(0, 0, range(15, 26), range(7, 12), 0, 0, 7); g.fill(); g.restore(); } });
+  const bark = paint(256, (g, n) => { g.fillStyle = '#e4e0d6'; g.fillRect(0, 0, n, n); for (let i = 0; i < 70; i++) { g.fillStyle = `rgba(45,40,36,${range(.2, .85)})`; g.fillRect(rnd() * n, rnd() * n, range(12, 70), range(2, 7)); } }, 1, 3);
+  const dark = paint(256, (g, n) => { g.fillStyle = '#6a5442'; g.fillRect(0, 0, n, n); for (let i = 0; i < 260; i++) { g.fillStyle = `rgba(${rnd() > .5 ? '30,22,16' : '150,125,100'},${range(.1, .5)})`; g.fillRect(rnd() * n, rnd() * n, range(2, 5), range(20, 90)); } }, 2, 2);
+  const birch = [], oak = [], leaves = [], spots = [];
+  for (let z = 6; z > -118; z -= 7.5) { spots.push([range(12.2, 14.5), z, 0], [range(15.5, 19), z - 3.5, 1]); if (z % 2) spots.push([range(-8, -6.6), z - 2, z % 4 === 0 ? 0 : 1]); }
+  for (const [x, z, kind] of spots) {
+    const h = kind ? range(6, 8) : range(6.5, 8.5), r = kind ? range(2, 2.7) : range(1.4, 1.9);
+    (kind ? oak : birch).push({ p: [x, h * .3, z], s: [kind ? 2 : 1, h * .6, kind ? 2 : 1], r: [range(-.03, .03), rnd() * 6, range(-.03, .03)] });
+    for (let i = 0; i < 105; i++) {
+      const u = range(-1, 1), a = rnd() * 6.3, q = Math.cbrt(range(.25, 1)), k = Math.sqrt(1 - u * u);
+      leaves.push({ p: [x + Math.cos(a) * k * r * q, h * .72 + u * r * 1.05 * q, z + Math.sin(a) * k * r * q], r: [range(-.7, .7), rnd() * 6.3, rnd() * 6.3], s: Array(3).fill(range(.8, 1.35)), c: `hsl(${kind ? 92 : 78}, 14%, ${Math.round(66 + u * 20)}%)` });
+    }
+  }
+  const trunk = new THREE.CylinderGeometry(.07, .13, 1, 10);
+  many(trunk, new THREE.MeshStandardMaterial({ map: bark, roughness: .9 }), birch); many(trunk, new THREE.MeshStandardMaterial({ map: dark, roughness: 1 }), oak);
+  const card = new THREE.PlaneGeometry(1.25, 1.25); card.setAttribute('normal', new THREE.Float32BufferAttribute([0, .9, .4, 0, .9, .4, 0, .6, .8, 0, .6, .8], 3));
+  many(card, new THREE.MeshStandardMaterial({ map: leafTex, alphaTest: .45, side: THREE.DoubleSide, roughness: 1 }), leaves);
+}
+{ // clapboard houses with white trim
+  const boards = paint(512, (g, n) => { g.fillStyle = '#fff'; g.fillRect(0, 0, n, n); for (let y = 0; y < n; y += 32) { const q = g.createLinearGradient(0, y, 0, y + 32); q.addColorStop(0, '#8f979b'); q.addColorStop(.14, '#fff'); q.addColorStop(1, '#e6eaec'); g.fillStyle = q; g.fillRect(0, y, n, 32); } }, 2, 1.4);
+  const tiles = paint(512, (g, n) => { g.fillStyle = '#4c5054'; g.fillRect(0, 0, n, n); for (let y = 0; y < 16; y++) for (let x = -1; x < 12; x++) { g.fillStyle = `hsl(210 5% ${range(26, 42)}%)`; g.fillRect((x + (y % 2) / 2) * n / 11, y * n / 16, n / 11 - 2, n / 16 - 3); } }, .35, .35);
+  const glass = new THREE.MeshStandardMaterial({ color: '#33464f', roughness: .12, metalness: .3 });
+  const house = (x, z, tone, turn) => {
+    const g = new THREE.Group(); g.position.set(x, -.05, z); g.rotation.y = turn; scene.add(g);
+    const wall = new THREE.MeshStandardMaterial({ color: tone, map: boards, roughness: .85 }), put = (geo, m, X, Y, Zz) => { const k = new THREE.Mesh(geo, m); k.position.set(X, Y, Zz); k.castShadow = k.receiveShadow = true; g.add(k); return k; };
+    const gable = new THREE.Shape([[-3.9, 0], [3.9, 0], [3.9, 4.6], [0, 7.2], [-3.9, 4.6]].map(p => new THREE.Vector2(...p))), body = new THREE.ExtrudeGeometry(gable, { depth: 9, bevelEnabled: false }); body.translate(0, 0, -9); body.attributes.uv.array.forEach((v, i, a) => a[i] = v / 4);
+    put(body, wall, 0, 0, 0);
+    const roof = new THREE.MeshStandardMaterial({ map: tiles, roughness: .95 });
+    for (const s of [-1, 1]) { const k = put(box(4.95, .14, 9.7), roof, s * 2.1, 5.93, -4.5); k.rotation.z = -s * .588; }
+    const trim = mat('#f5f4ee');
+    for (const [X, Y] of [[-2.3, 1.7], [2.3, 1.7], [-1.9, 4], [1.9, 4]]) { put(box(1.25, 1.55, .08), trim, X, Y, .02); put(box(1.02, 1.32, .1), glass, X, Y, .03); put(box(.05, 1.32, .12), trim, X, Y, .035); put(box(1.02, .05, .12), trim, X, Y, .035); for (const s of [-1, 1]) put(box(.34, 1.5, .07), mat('#3d4c57'), X + s * .84, Y, .03); }
+    put(box(1.3, 2.35, .08), trim, 0, 1.17, .02); put(box(1, 2.1, .12), mat('#b3202b'), 0, 1.07, .03); put(box(1.9, .16, 1.2), mat('#a9a598'), 0, .04, .6);
+    put(box(3.6, 3, 6), wall, 5.7, 1.5, -3.4); put(box(4, .16, 6.4), roof, 5.7, 3.08, -3.4); put(box(2.7, 2.3, .1), trim, 5.7, 1.15, -.37);
+  };
+  ['#a9c4d3', '#efe9dc', '#b9ceb8', '#a9c4d3', '#e6d7b4', '#c5d3dc', '#efe9dc'].forEach((c, i) => { house(25, 2 - i * 17, c, -Math.PI / 2); house(-18, -6 - i * 19, ['#e6d7b4', '#a9c4d3', '#efe9dc'][i % 3], Math.PI / 2); });
+}
+{ // sky with soft clouds, also used to light the scene
+  const c = document.createElement('canvas'); c.width = 2048; c.height = 1024; const g = c.getContext('2d'), q = g.createLinearGradient(0, 0, 0, 1024);
+  q.addColorStop(0, '#2f73b8'); q.addColorStop(.3, '#6ea8d8'); q.addColorStop(.49, '#cfe2ec'); q.addColorStop(.53, '#c9dbe4'); q.addColorStop(.6, '#8f9a78'); q.addColorStop(1, '#6d7a4c'); g.fillStyle = q; g.fillRect(0, 0, 2048, 1024);
+  for (let i = 0; i < 26; i++) { const x = rnd() * 2048, y = range(210, 455), w = range(60, 190) * (y / 420); for (let k = 0; k < 46; k++) { const X = x + range(-w, w), Y = y - Math.abs(range(-1, 1)) * w * .32 * (1 - Math.abs(X - x) / w / 1.15), R = range(10, 34) * w / 130; for (const o of [-2048, 0, 2048]) { const e = g.createRadialGradient(X + o, Y, 0, X + o, Y, R); e.addColorStop(0, 'rgba(255,255,255,.34)'); e.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = e; g.fillRect(X + o - R, Y - R, 2 * R, 2 * R); } } }
+  const t = new THREE.CanvasTexture(c); t.mapping = THREE.EquirectangularReflectionMapping; t.colorSpace = THREE.SRGBColorSpace;
+  scene.background = t; scene.environment = t; scene.environmentIntensity = .55;
+}
+
+/* ---------- People and obstacles ---------- */
+const bytes = (s, T) => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return new T(u.buffer); };
+function geometry(m, scale) {
+  const g = new THREE.BufferGeometry(), p = bytes(m.p, Int16Array);
+  g.setAttribute('position', new THREE.BufferAttribute(Float32Array.from(p, v => v / scale), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(bytes(m.n, Int8Array), 3, true));
+  if (m.j) { g.setAttribute('skinIndex', new THREE.BufferAttribute(bytes(m.j, Uint8Array), 4)); g.setAttribute('skinWeight', new THREE.BufferAttribute(bytes(m.w, Uint8Array), 4, true)); }
+  g.setIndex(new THREE.BufferAttribute(bytes(m.i, Uint16Array), 1)); return g;
+}
+const [people, specs] = await Promise.all(['people.json', 'glasses.json'].map(f => fetch(f).then(r => { if (!r.ok) throw new Error(f); return r.json(); })))
+  .catch(e => { $('say').textContent = 'The people could not load. Reload the page to try again.'; throw e; });
+for (const k of ['female', 'male']) people[k].meshes.forEach(m => m.geo = geometry(m, 10000));
+const skinMat = new THREE.MeshStandardMaterial({ color: '#b4bbc7', roughness: .62 });
+const X = new THREE.Vector3(1, 0, 0), Z = new THREE.Vector3(0, 0, 1);
+// A sculpted figure on a simple skeleton. Every bone's rest pose is unrotated, facing -Z.
+function human(kind, shirt, trousers, shoes = '#2f3437') {
+  const src = people[kind], g = new THREE.Group(), b = {};
+  const bones = src.bones.map(([name, parent, x, y, z]) => {
+    const o = b[name] = new THREE.Bone(); o.rest = new THREE.Vector3(x, y, z);
+    o.position.copy(o.rest); if (parent >= 0) o.position.sub(new THREE.Vector3(...src.bones[parent].slice(2)));
+    return o;
+  });
+  src.bones.forEach(([, parent], i) => parent >= 0 ? bones[parent].add(bones[i]) : g.add(bones[i]));
+  g.updateMatrixWorld(true);
+  const skel = new THREE.Skeleton(bones), color = { top: mat(shirt), trousers: mat(trousers), shoes: mat(shoes), skin: skinMat, eyes: skinMat };
+  for (const m of src.meshes) {
+    const k = new THREE.SkinnedMesh(m.geo, color[m.name]); k.castShadow = k.receiveShadow = true; k.frustumCulled = false;
+    g.add(k); k.bind(skel, new THREE.Matrix4());
+  }
+  const arms = ['.L', '.R'].map(s => {
+    const up = b['upperarm01' + s], low = b['lowerarm01' + s], d = low.rest.clone().sub(up.rest), sign = s === '.L' ? -1 : 1;
+    const side = new THREE.Quaternion().setFromAxisAngle(Z, -(Math.atan2(d.x, -d.y) - sign * .13));
+    const axis = X.clone().applyQuaternion(side.clone().invert());
+    return { hand: b['wrist' + s], set(swing, bend) { up.quaternion.setFromAxisAngle(X, swing).multiply(side); low.quaternion.setFromAxisAngle(axis, bend); } };
+  });
+  g.walk = (p, amp = 1) => {
+    ['.L', '.R'].forEach((s, i) => {
+      const q = p + i * Math.PI, hip = Math.sin(q) * .42 * amp, knee = Math.max(0, Math.cos(q)) * .75 * amp + .06 * amp;
+      b['upperleg01' + s].rotation.x = hip; b['lowerleg01' + s].rotation.x = -knee; b['foot' + s].rotation.x = (knee - hip) * .55;
+      arms[i].set(-Math.sin(q) * .38 * amp, .22 + .12 * amp);
+    });
+    b.root.position.y = b.root.rest.y - (1 - Math.abs(Math.cos(p))) * .025 * amp;
+    b.spine01.rotation.y = Math.sin(p) * .06 * amp; b.head.rotation.y = -Math.sin(p) * .04 * amp;
+  };
+  Object.assign(g, { head: b.head, arms, src }); g.walk(0, 0); return g;
+}
+const wearer = human('female', '#1f7a8c', '#34424d'); scene.add(wearer);
+const eyes = new THREE.PerspectiveCamera(56, 4 / 3, .15, 60);
+{ // the real glasses design, resting on the nose
+  const h = wearer.head, s = wearer.src, at = new THREE.Group();
+  at.position.set(0, s.eye[1] - .001, s.bridge + .002).sub(h.rest); h.add(at);
+  for (const m of specs) {
+    const lens = m.name.startsWith('lens');
+    const k = new THREE.Mesh(geometry(m, 1e5), new THREE.MeshStandardMaterial(lens ? { color: '#dff1f7', transparent: true, opacity: .22, roughness: .1 } : { color: m.color, roughness: .55 }));
+    k.castShadow = !lens; at.add(k);
+  }
+  eyes.position.set(.09, .01, -.02); eyes.rotation.x = -15 * Math.PI / 180; at.add(eyes);
+}
+const cane = new THREE.Group(); scene.add(cane);
+const palm = new THREE.Vector3().subVectors(wearer.arms[1].hand.rest, wearer.src.bones.filter(x => x[0] === 'lowerarm01.R').map(x => new THREE.Vector3(...x.slice(2)))[0]).setLength(.085);
+{ add(cane, cyl(.012, .01, 1.25, 10), '#ffffff', 0, -.62, 0); add(cane, cyl(.014, .014, .22, 10), '#d63a2b', 0, -1.08, 0); add(cane, ball(.028), '#ffffff', 0, -1.25, 0); }
+
+const make = {
+  person(i) { const p = human(i % 2 ? 'male' : 'female', ['#d1495b', '#edae49', '#7a5ba6', '#3d6fb4'][i % 4], ['#3b4a57', '#5a4a3f'][(i >> 1) % 2], '#f1ede2'); p.rotation.y = Math.PI; return { g: p, r: .3, size: [.62, 1.75, .4], speed: 1 }; },
+  'potted plant'() { const g = new THREE.Group(); add(g, cyl(.32, .23, .5), '#c8643c', 0, .25, 0); for (let i = 0; i < 9; i++) { const l = add(g, ball(.22), i % 2 ? '#4d8f46' : '#67aa55', Math.sin(i * 2.4) * .2, .75 + i * .06, Math.cos(i * 2.4) * .2); l.scale.set(.7, 1.3, .7); } return { g, r: .4, size: [.75, 1.45, .75] }; },
+  bench() { const g = new THREE.Group(); for (let i = 0; i < 3; i++) { add(g, box(1.5, .05, .13), '#a8703f', 0, .46, -.16 + i * .16); if (i < 2) add(g, box(1.5, .13, .04), '#a8703f', 0, .68 + i * .18, .24); } for (const s of [-.6, .6]) { add(g, box(.06, .46, .42), '#3c4448', s, .23, 0); add(g, box(.06, .5, .05), '#3c4448', s, .68, .27); } return { g, r: .8, size: [1.5, .95, .5] }; },
+  dog() { const g = new THREE.Group(); const b = add(g, cap(.14, .42), '#b98652', 0, .45, 0); b.rotation.x = Math.PI / 2; add(g, ball(.13), '#b98652', 0, .68, .36); add(g, box(.09, .08, .15), '#8f6237', 0, .64, .49); for (const s of [-1, 1]) { add(g, box(.04, .12, .06), '#8f6237', s * .1, .74, .33); for (const z of [-.22, .22]) add(g, cyl(.035, .03, .36, 10), '#b98652', s * .09, .18, z); } const t = add(g, cap(.03, .22), '#8f6237', 0, .62, -.4); t.rotation.x = .9; return { g, r: .35, size: [.36, .85, 1] }; },
+  car() {
+    const g = new THREE.Group(), paintwork = new THREE.MeshStandardMaterial({ color: '#a5202c', roughness: .3, metalness: .35 }), dark = new THREE.MeshStandardMaterial({ color: '#1b262c', roughness: .15, metalness: .4 });
+    const side = (pts, w, m, y = 0) => { const sh = new THREE.Shape(); sh.moveTo(...pts[0]); sh.splineThru(pts.slice(1).map(p => new THREE.Vector2(...p))); const k = new THREE.Mesh(new THREE.ExtrudeGeometry(sh, { depth: w, bevelSize: .07, bevelThickness: .07, bevelSegments: 4, curveSegments: 30 }), m); k.rotation.y = -Math.PI / 2; k.position.set(w / 2, y, 0); k.castShadow = true; g.add(k); };
+    side([[-2.05, .35], [-2.1, .7], [-1.9, .92], [-.9, .98], [.9, .95], [1.95, .78], [2.12, .55], [2.05, .32], [0, .28], [-2.05, .35]], 1.62, paintwork);
+    side([[-1.75, .9], [-1.2, 1.36], [-.2, 1.46], [.45, 1.34], [1.15, .9], [-1.75, .9]], 1.3, dark);
+    side([[-1.05, 1.38], [-.3, 1.47], [.35, 1.38], [-.3, 1.4], [-1.05, 1.38]], 1.22, paintwork);
+    for (const x of [-.8, .8]) for (const z of [-1.32, 1.32]) { const w = add(g, cyl(.33, .33, .24, 28), '#17191b', x, .33, z); w.rotation.z = Math.PI / 2; const h = add(g, cyl(.2, .2, .26, 20), '#b9bdc0', x, .33, z); h.rotation.z = Math.PI / 2; }
+    for (const x of [-.6, .6]) add(g, box(.34, .13, .1), '#fffbe8', x, .66, 2.1);
+    return { g, r: 1.1, size: [1.8, 1.45, 4.1], speed: 6 };
+  },
+  pit() { const g = new THREE.Group(); const m = add(g, cyl(.75, .75, .02, 36), '#15110f', 0, .012, 0); m.castShadow = false; const r = add(g, new THREE.TorusGeometry(.77, .05, 6, 36), '#8a7a66', 0, .02, 0); r.rotation.x = Math.PI / 2; return { g, r: .8, size: [1.5, .05, 1.5] }; }
+};
+let objects = [], made = 0;
+function place(cls, x, d, wake = 14) {
+  const o = { cls, x, d, wake, phase: made, known: false, ...make[cls](made++) };
+  o.g.position.set(x, 0, -d); scene.add(o.g); objects.push(o); return o;
+}
+
+/* ---------- Simulation state ---------- */
+let S, running = false, alertsOn = true, voiceOn = true, selfSteer = false, steer = 0, sayTimer;
+function show(text, urgent, stay) {
+  $('say').textContent = text; $('say').className = urgent ? 'urgent' : ''; $('top').classList.toggle('off', !text);
+  clearTimeout(sayTimer); if (!stay) sayTimer = setTimeout(() => $('top').classList.add('off'), 3500);
+}
+function tell(note) { $('note').textContent = note; if (!note) return; if ($('top').classList.contains('off')) $('say').textContent = ''; $('top').classList.remove('off'); clearTimeout(sayTimer); sayTimer = setTimeout(() => $('top').classList.add('off'), 4000); }
+function speak(text, urgent) {
+  if (S.noted !== S.t) $('note').textContent = '';
+  show(text, urgent);
+  const s = window.speechSynthesis;
+  if (!voiceOn || !s) return;
+  if (urgent) s.cancel(); else if (s.speaking) return;
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 1.15; s.speak(u);
+}
+function reset() {
+  objects.forEach(o => scene.remove(o.g)); objects = []; made = 0; tracks = []; spoken = new Map(); lastSpokeAt = -1e9;
+  S = { t: 0, x: 0, d: 0, v: 0, vx: 0, phase: 0, detAt: 0, pause: 0, notes: [], done: false, boxes: [], pitHits: 0 };
+  place('potted plant', .15, 10); place('person', -.55, 33); place('person', .55, 33); place('car', 4.9, 95, 65);
+  place('bench', .5, 38); place('dog', -.35, 46); place('pit', .1, 54);
+  running = false; $('go').textContent = 'Start walk'; $('note').textContent = ''; show('', false); pose(0);
+}
+const NAMES = { pit: 'Pit', 'potted plant': 'Plant', person: 'Person', bench: 'Bench', dog: 'Dog', car: 'Car' };
+function notice(o, how) {
+  if (o.known) return;
+  o.known = true; S.noted = S.t;
+  const m = Math.max(0, o.d - S.d);
+  if (o.cls !== 'car') S.notes.push({ m, how });
+  tell(how === 'cane' ? `${NAMES[o.cls]} found by the cane, ${m.toFixed(1)} m away` : `${m.toFixed(1)} m away`);
+}
+const CLEAR = .5;
+function blocked(x, reach) { return objects.some(o => o.known && o.d - S.d < reach && o.d - S.d > -o.r - .25 && Math.abs(x - o.x) < o.r + CLEAR); }
+function plan() { // choose the nearest clear line past everything the wearer knows about
+  let best = null, cost = 1e9;
+  for (let c = -2; c <= 2.01; c += .1) {
+    if (blocked(c, 5)) continue;
+    const k = Math.abs(c - S.x) * .6 + Math.abs(c);
+    if (k < cost) { cost = k; best = c; }
+  }
+  return best;
+}
+const corner = new THREE.Vector3();
+function look() { // stands in for the AI: boxes of what the glasses camera can see
+  scene.updateMatrixWorld(true); eyes.updateMatrixWorld(true);
+  const dets = [], W = 640, H = 480;
+  for (const o of objects) {
+    const dist = o.d - S.d;
+    if (dist < .3 || dist > (o.cls === 'car' ? 32 : 13)) continue;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, ok = true;
+    for (let i = 0; i < 8; i++) {
+      corner.set((i & 1 ? .5 : -.5) * o.size[0], i & 2 ? o.size[1] : 0, (i & 4 ? .5 : -.5) * o.size[2]);
+      o.g.localToWorld(corner); corner.applyMatrix4(eyes.matrixWorldInverse);
+      if (corner.z > -.15) { ok = false; break; }
+      corner.applyMatrix4(eyes.projectionMatrix);
+      const px = (corner.x + 1) / 2 * W, py = (1 - corner.y) / 2 * H;
+      x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+    }
+    if (!ok) continue;
+    const full = (x1 - x0) * (y1 - y0);
+    x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(W, x1); y1 = Math.min(H, y1);
+    if (x1 - x0 < 8 || y1 - y0 < 4 || (x1 - x0) * (y1 - y0) < full * .3) continue;
+    dets.push({ class: o.cls, bbox: [x0, y0, x1 - x0, y1 - y0], obj: o, dist });
+  }
+  dets.sort((a, b) => a.dist - b.dist); // hide what stands behind something nearer
+  return dets.filter((d, i) => !dets.slice(0, i).some(n => {
+    const [ax, ay, aw, ah] = d.bbox, [bx, by, bw, bh] = n.bbox;
+    return Math.max(0, Math.min(ax + aw, bx + bw) - Math.max(ax, bx)) * Math.max(0, Math.min(ay + ah, by + bh) - Math.max(ay, by)) > aw * ah * .75;
+  }));
+}
+function step(dt) {
+  S.t += dt; const now = S.t * 1000;
+  for (const o of objects) if (o.speed && o.d - S.d < o.wake) {
+    const gap = o.d - S.d; // people wait politely instead of walking into the wearer
+    if (o.cls === 'person' && gap > 0 && gap < .9 && Math.abs(o.x - S.x) < .65) { o.g.walk(0, 0); continue; }
+    o.d -= o.speed * dt; o.g.position.z = -o.d;
+    if (o.g.walk) o.g.walk(S.t * 5.6 + o.phase);
+  }
+  if (now >= S.detAt) { // about 8 looks a second, like a phone
+    S.detAt = now + 125;
+    const dets = look(); S.boxes = dets;
+    if (alertsOn) {
+      updateTracks(dets.filter(d => d.class !== 'pit'), 640, 480, now);
+      const pit = dets.find(d => d.class === 'pit' && d.dist < 4.5 && Math.abs(d.obj.x - S.x) < 1.4 && !d.obj.told);
+      S.pitHits = pit ? S.pitHits + 1 : 0;
+      if (pit && S.pitHits >= 3) { pit.obj.told = true; lastSpokeAt = now; notice(pit.obj, 'alert'); S.pause = 1.5; speak('Stop. Possible pit ahead', true); }
+      else { const a = nextAlert(now); if (a) { a.objs.forEach(o => notice(o, 'alert')); speak(a.text, a.urgent); } }
+    }
+  }
+  for (const o of objects) if (!o.known && o.d - S.d > 0 && o.d - S.d < o.r + 1 && Math.abs(o.x - S.x) < o.r + .45) { notice(o, 'cane'); S.pause = 1; }
+  S.pause = Math.max(0, S.pause - dt);
+  let want = S.x;
+  if (selfSteer) want = S.x + steer; else { const p = plan(); want = p === null ? S.x : p; }
+  const ahead = blocked(S.x, 0) || objects.some(o => o.known && o.d > S.d - .1 && o.d - S.d < o.r + .75 && Math.abs(S.x - o.x) < o.r + CLEAR - .08);
+  const goal = S.pause > 0 || ahead ? 0 : 1.1;
+  S.v += (goal - S.v) * Math.min(1, dt * (goal ? 3 : 8));
+  const vx = S.pause > .4 ? 0 : Math.max(-.7, Math.min(.7, (want - S.x) * 2.5));
+  S.vx += (vx - S.vx) * Math.min(1, dt * 6);
+  S.x = Math.max(-2.1, Math.min(2.1, S.x + S.vx * dt)); S.d += S.v * dt;
+  S.phase += Math.max(S.v, Math.abs(S.vx)) * dt * 4.6;
+  if (S.d >= LEN) {
+    S.done = true; running = false; $('go').textContent = 'Walk again';
+    const n = S.notes, avg = n.reduce((a, b) => a + b.m, 0) / (n.length || 1);
+    speak('You have arrived', false); clearTimeout(sayTimer);
+    $('note').textContent = `${n.length} obstacles, noticed ${avg.toFixed(1)} m away on average. ${alertsOn ? 'Turn Alerts off and walk again to compare.' : 'Turn Alerts on to compare.'}`;
+  }
+}
+const hand = new THREE.Vector3(), tip = new THREE.Vector3(), down = new THREE.Vector3(0, -1, 0);
+function pose() {
+  wearer.position.set(S.x, 0, -S.d); wearer.rotation.y = -S.vx * .5;
+  wearer.walk(S.phase, Math.min(1, Math.hypot(S.v, S.vx) / .8));
+  const a = wearer.arms[1]; a.set(.12, .75); a.hand.rotation.x = -.35;
+  wearer.updateMatrixWorld(true); a.hand.localToWorld(hand.copy(palm));
+  tip.set(S.x + Math.sin(S.phase) * .42, .03, -S.d - 1.15);
+  cane.position.copy(hand); cane.quaternion.setFromUnitVectors(down, tip.sub(hand).normalize());
+  cane.scale.y = hand.distanceTo(corner.set(S.x + Math.sin(S.phase) * .42, .03, -S.d - 1.15)) / 1.25;
+  sun.position.set(S.x + 10, 15, -S.d - 7); sun.target.position.set(S.x, 0, -S.d - 4);
+}
+
+/* ---------- Cameras and drawing ---------- */
+const cam = new THREE.PerspectiveCamera(46, 1, .1, 140);
+const VIEWS = [['behind', .5, .34, 5.6], ['side', 1.45, .16, 5], ['front', 2.6, .05, 1.35], ['glasses', 0, 0, 0]];
+let vi = 0, yaw = .5, tilt = .34, zoom = 5.6;
+function setView(i) { vi = i; [, yaw, tilt, zoom] = VIEWS[i]; $('view').textContent = 'View: ' + VIEWS[i][0]; }
+const eye = $('eye'), eg = eye.getContext('2d');
+let vw = 1, vh = 1;
+function size() {
+  const w = vw = $('stage').clientWidth, h = vh = $('stage').clientHeight; renderer.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix();
+  const ew = w < 700 ? 156 : 280; eye.style.width = ew + 'px'; eye.style.height = ew * .75 + 'px'; eye.width = 480; eye.height = 360;
+  $('eyeLabel').style.top = 14 + ew * .75 - 27 + 'px';
+}
+const watch = new ResizeObserver(size); watch.observe($('stage'));
+let eyeTick = 0;
+function drawEye() { // render the glasses view on the main canvas first, then copy it to the inset
+  const w = renderer.domElement.width, h = renderer.domElement.height, pr = renderer.getPixelRatio();
+  const ew = Math.min(480, w), eh = Math.min(360, h);
+  wearer.visible = false; eyes.aspect = 4 / 3; eyes.updateProjectionMatrix();
+  renderer.setViewport(0, 0, ew / pr, eh / pr); renderer.setScissor(0, 0, ew / pr, eh / pr); renderer.setScissorTest(true);
+  renderer.render(scene, eyes); renderer.setScissorTest(false);
+  eg.drawImage(renderer.domElement, 0, h - eh, ew, eh, 0, 0, 480, 360);
+  wearer.visible = true;
+  boxes(eg, .75);
+}
+function boxes(g, k) {
+  g.lineWidth = 4; g.font = '700 20px Verdana, sans-serif';
+  for (const b of alertsOn ? S.boxes : []) {
+    const [x, y, w, h] = b.bbox.map(v => v * k), t = b.class === 'pit' ? 'pit (planned)' : b.class;
+    g.strokeStyle = b.class === 'pit' ? '#d63a2b' : '#ffcf24'; g.strokeRect(x, y, w, h);
+    const ty = Math.max(24, y), tx = Math.min(x, 470 - g.measureText(t).width);
+    g.fillStyle = g.strokeStyle; g.fillRect(tx - 2, ty - 24, g.measureText(t).width + 12, 24);
+    g.fillStyle = b.class === 'pit' ? '#fff' : '#14222b'; g.fillText(t, tx + 4, ty - 6);
+  }
+}
+function draw() {
+  pose();
+  if (eyeTick++ % 3 === 1) drawEye();
+  renderer.shadowMap.needsUpdate = true; // after the inset, which hides the wearer
+  renderer.setViewport(0, 0, vw, vh);
+  if (VIEWS[vi][0] === 'glasses') {
+    wearer.visible = false; eyes.aspect = cam.aspect; eyes.updateProjectionMatrix();
+    renderer.render(scene, eyes); wearer.visible = true;
+    eyes.aspect = 4 / 3; eyes.updateProjectionMatrix(); return;
+  }
+  const near = VIEWS[vi][0] === 'front', ty = (near ? 1.5 : 1.05) + (vw < 700 ? .55 : 0), tz = -S.d - (near ? 0 : .8);
+  cam.position.set(S.x * .7 + Math.sin(yaw) * Math.cos(tilt) * zoom, Math.max(.3, ty + Math.sin(tilt) * zoom), tz + Math.cos(yaw) * Math.cos(tilt) * zoom);
+  cam.lookAt(S.x * .7, ty, tz); renderer.render(scene, cam);
+}
+let last = performance.now();
+function frame(n) {
+  let dt = Math.min(.1, (n - last) / 1000); last = n;
+  while (running && dt > 0) { step(Math.min(dt, .033)); dt -= .033; }
+  draw(); requestAnimationFrame(frame);
+}
+
+/* ---------- Controls ---------- */
+$('go').onclick = () => {
+  if (S.done) reset();
+  running = !running; $('go').textContent = running ? 'Pause' : 'Continue';
+  if (running && S.t === 0) speak('Walking', false);
+  if (!running) speechSynthesis?.cancel();
+};
+$('menu').onclick = () => { const open = $('more').hidden; $('more').hidden = !open; $('menu').setAttribute('aria-expanded', open); $('menu').textContent = open ? 'Close' : 'More'; };
+$('again').onclick = () => { speechSynthesis?.cancel(); reset(); };
+$('view').onclick = () => setView((vi + 1) % VIEWS.length);
+const toggle = (id, set) => $(id).onclick = e => { const on = e.currentTarget.getAttribute('aria-pressed') !== 'true'; e.currentTarget.setAttribute('aria-pressed', on); set(on); };
+toggle('alerts', on => { alertsOn = on; tracks = []; show(on ? 'Alerts on' : 'Alerts off: cane only', false); });
+toggle('voice', on => { voiceOn = on; if (!on) speechSynthesis?.cancel(); });
+toggle('self', on => { selfSteer = on; tell(on ? 'You steer. The wearer stops if something is in the way.' : 'The wearer steers around what the alerts or cane find.'); });
+document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => {
+  if (S.done || S.d > LEN - 12) { tell('Too close to the end. Press Restart to add more.'); return; }
+  const c = b.dataset.add; place(c, Math.max(-1.4, Math.min(1.4, S.x)), S.d + 9);
+  tell(`${NAMES[c]} added 9 m ahead`);
+});
+const held = {};
+addEventListener('keydown', e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { held[e.key] = 1; steer = (held.ArrowRight || 0) - (held.ArrowLeft || 0); if (selfSteer) e.preventDefault(); } });
+addEventListener('keyup', e => { delete held[e.key]; steer = (held.ArrowRight || 0) - (held.ArrowLeft || 0); });
+const c = $('world'); let grab = null;
+c.onpointerdown = e => { c.setPointerCapture(e.pointerId); if (selfSteer) steer = e.clientX < innerWidth / 2 ? -1 : 1; else grab = [e.clientX, e.clientY]; };
+c.onpointermove = e => { if (!grab) return; yaw -= (e.clientX - grab[0]) * .008; tilt = Math.max(0, Math.min(1.3, tilt + (e.clientY - grab[1]) * .006)); grab = [e.clientX, e.clientY]; };
+c.onpointerup = c.onpointercancel = () => { grab = null; steer = 0; };
+c.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(.6, Math.min(14, zoom * (1 + e.deltaY * .001))); }, { passive: false });
+document.addEventListener('visibilitychange', () => { if (document.hidden && running) $('go').click(); });
+
+size(); reset(); setView(0); $('go').disabled = false; requestAnimationFrame(frame);
+window.sim = { step, draw, get S() { return S; }, get objects() { return objects; }, setView };
+</script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipit</title>
+<meta name="description" content="A little lookout for blind walkers. Pipit spots people and obstacles ahead, and says so when it can't see.">
+<meta name="theme-color" content="#0f2a33">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="home">
+  <img src="icon.svg" alt="" width="120" height="120">
+  <h1>Pipit</h1>
+  <p id="tagline"></p>
+  <button id="start" class="big"></button>
+  <p id="status" role="status"></p>
+  <p id="warning" class="warning"></p>
+  <label for="lang" id="langLabel"></label>
+  <select id="lang"><option value="en">English</option><option value="ms">Bahasa Melayu</option></select>
+  <label for="talk" id="talkLabel"></label>
+  <select id="talk"><option value="quiet"></option><option value="normal"></option></select>
+  <details>
+    <summary id="moreLabel"></summary>
+    <label for="clip" id="clipLabel"></label>
+    <input id="clip" type="file" accept="video/*">
+    <label for="pit" id="pitLabel"></label>
+    <input id="pit" type="url" placeholder="https://teachablemachine.withgoogle.com/models/...">
+    <button id="save"></button>
+  </details>
+  <nav aria-label="More about Pipit"><a href="glasses/">Glasses design in 3D</a> <a href="walk/">Walk simulation</a></nav>
+</main>
+
+<main id="live" hidden>
+  <div id="stage" aria-hidden="true"><video id="video" playsinline muted></video><canvas id="overlay"></canvas><span id="stats"></span></div>
+  <p id="caption" aria-hidden="true"></p>
+  <button id="around" class="big"></button>
+  <div class="row"><button id="repeat"></button><button id="stop"></button></div>
+</main>
+
+<script src="engine/ort.wasm.min.js"></script>
+<script src="words.js"></script>
+<script src="detector.js"></script>
+<script src="rules.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
